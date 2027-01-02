@@ -13998,17 +13998,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     nv_rs_rm_api_lock();
                     return Err(-5);
                 }
-                node.recover_mem_mapper_map_pins(
-                    &mut KernelOs,
+                cleanup_node_before_engine_retirement(
+                    node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     gpu_id,
-                    false,
                 );
-                // Drop revoked dma-buf pins and release kernel `ioremap_wc` dynamic BAR1
-                // mappings before hardware teardown reclaims the BAR1 aperture, so a later
-                // re-activation can neither alias a stale kernel `ioremap` nor collide with
-                // recycled cookies/addresses and revoked exports do not retain pins.
-                release_bar1_mappings_locked(gpu_id);
             }
             // Its engine made the eviction copies; those of a GPU with GSP firmware end in `on_ga10x_dma_quiesced`.
             let gv100 = (*ptr::addr_of!(LIVE_ENGINES))

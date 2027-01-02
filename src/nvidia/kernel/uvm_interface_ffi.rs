@@ -1726,6 +1726,9 @@ fn finish_retiring_parent(
             while let Some((dev1, dev2, generation)) =
                 iface.take_p2p_object_for_device_with_generation(device)
             {
+                // SAFETY: every caller of `finish_retiring_parent` holds the bridge
+                // `LockGuard` that `teardown_p2p_devices` needs, and `generation` is the one
+                // stored with this P2P object, so only that pair's reference is dropped.
                 unsafe { teardown_p2p_devices(iface, dev1, dev2, generation) };
             }
             let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
@@ -1740,6 +1743,8 @@ fn finish_retiring_parent(
             while let Some((dev1, dev2, generation)) =
                 iface.take_p2p_object_for_session_with_generation(session)
             {
+                // SAFETY: as for the device parent above: the caller holds the bridge
+                // `LockGuard`, and the generation is the one stored with this P2P object.
                 unsafe { teardown_p2p_devices(iface, dev1, dev2, generation) };
             }
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);

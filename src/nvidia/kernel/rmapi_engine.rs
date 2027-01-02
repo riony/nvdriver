@@ -12953,6 +12953,16 @@ impl LiveEngine {
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
     /// `busDestroyMailbox_GP100`/`GV100`).
     #[inline(never)]
+    /// The first P2P slot in `range` with no peer and no mailbox cleanup debt. A slot whose
+    /// clear failed stays out of allocation until `retry_pending_p2p_mailbox_clears` clears
+    /// it. Both endpoints of a new pair take their slot from here.
+    fn free_p2p_slot(&self, range: core::ops::Range<usize>) -> Option<usize> {
+        range.into_iter().find(|&peer_id| {
+            self.p2p_peers[peer_id].remote_gpu_id == 0
+                && self.p2p_mailbox_cleanup_pending & (1u8 << peer_id) == 0
+        })
+    }
+
     pub fn destroy_p2p_mailbox_slot_checked(&self, peer_id: u8) -> bool {
         if self.pci.is_null() || peer_id >= 8 {
             return false;
@@ -17715,6 +17725,9 @@ fn runtime_hshub_seq(pci: *mut c_void) -> u64 {
     }
     #[cfg(not(test))]
     {
+        // SAFETY: `pci` is the live `nv_rs_pci` token of this engine. The C side looks its
+        // owner up under `runtime_owner_lock` (a mutex, so process context), returns 0 for an
+        // unknown token, reads the sequence under the owner's spinlock and keeps no pointer.
         unsafe { nv_rs_runtime_hshub_seq(pci) }
     }
 }
@@ -17731,6 +17744,9 @@ fn runtime_request_hshub_update(
         return rc;
     }
     // The fourth HSHUB configuration word is zero on GV100 (`nvl::hshub_update_rpc`).
+    // SAFETY: `pci` is the live `nv_rs_pci` token of this engine; an unknown token returns
+    // -ENODEV. The call can sleep (it waits up to 2 x 5 s for the runtime worker), so the
+    // callers run in process context. The words go by value and the pointer is not kept.
     unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, 0, seq) }
 }
 
@@ -17827,6 +17843,8 @@ fn program_hshub_route(
 /// Best-effort rollback of one endpoint to its checked snapshot after a partial pair setup.
 /// Returns false when the rollback could not be confirmed and the caller must retain route
 /// cleanup state instead of racing an unfenced runtime update or overwriting a newer one.
+/// The rollback counts only when a checked readback shows the snapshot's words, whichever
+/// path wrote them.
 fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
     let rc = runtime_request_hshub_update(
         eng.pci,
@@ -17836,12 +17854,37 @@ fn restore_hshub_snapshot(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
         snapshot.seq,
     );
     if rc == 0 {
-        return true;
+        return hshub_snapshot_restored(eng, snapshot);
     }
     if rc == RUNTIME_HSHUB_RC_STALE_SNAPSHOT || runtime_hshub_fence_blocks_direct(rc) {
         return false;
     }
-    write_hshub_direct_checked(eng, snapshot).is_some()
+    write_hshub_direct_checked(eng, snapshot).is_some() && hshub_snapshot_restored(eng, snapshot)
+}
+
+/// Whether the HSHUB/FBHUB registers read back as `snapshot`: the three routing words
+/// exactly, both LTCS2 words, and the `USE_NVLINK_PEER` bits of both LTCS words. The runtime
+/// worker rebuilds only those LTCS bits from CONFIG0 (`pmu_bringup`, HSHUB update), so the
+/// other LTCS bits are not compared. A failed or sentinel read is not a match.
+fn hshub_snapshot_restored(eng: &LiveEngine, snapshot: &HshubSnapshot) -> bool {
+    use nv_rs_core::gpu::nvlink_gv100 as nvl;
+    let Some(now) = read_hshub_snapshot(eng) else {
+        return false;
+    };
+    let Some(hshub_ltcs) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS) else {
+        return false;
+    };
+    let Some(hshub_ltcs2) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS2) else {
+        return false;
+    };
+    let peers = nvl::USE_NVLINK_PEER_MASK;
+    now.c0 == snapshot.c0
+        && now.c1 == snapshot.c1
+        && now.c2 == snapshot.c2
+        && now.ltcs & peers == snapshot.ltcs & peers
+        && hshub_ltcs & peers == snapshot.ltcs & peers
+        && now.ltcs2 == snapshot.ltcs2
+        && hshub_ltcs2 == snapshot.ltcs2
 }
 
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
@@ -20244,35 +20287,15 @@ impl LiveEnginePool {
                 self.retry_pending_p2p_mailbox_clears(idx_b);
                 let slot_range = |is_gv100: bool| {
                     if use_nvlink {
-                        (0usize, 4usize)
+                        0..4
                     } else if is_gv100 {
-                        (4usize, 8usize)
+                        4..8
                     } else {
-                        (0usize, 8usize)
+                        0..8
                     }
                 };
-                let (lo_a, hi_a) = slot_range(a_gv100);
-                let (lo_b, hi_b) = slot_range(b_gv100);
-                let peer_a = lo_a
-                    + self.engines[idx_a].p2p_peers[lo_a..hi_a]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_a].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_a + i)))
-                                    == 0
-                        })?;
-                let peer_b = lo_b
-                    + self.engines[idx_b].p2p_peers[lo_b..hi_b]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_b].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_b + i)))
-                                    == 0
-                        })?;
+                let peer_a = self.engines[idx_a].free_p2p_slot(slot_range(a_gv100))?;
+                let peer_b = self.engines[idx_b].free_p2p_slot(slot_range(b_gv100))?;
                 (peer_a, peer_b, true)
             }
         };
@@ -47962,6 +47985,82 @@ mod tests {
             });
         }
         set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_hshub_rollback_counts_only_after_a_matching_readback() {
+        const C0: u64 = 0x001f_bc00;
+        const C2: u64 = 0x001f_bc08;
+        const HSHUB_LTCS: u64 = 0x001f_bc20;
+        const FBHUB_LTCS: u64 = 0x0010_0800;
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        let pool = hshub_pool(&mock, 91, 92);
+        let eng = &pool.engines[0];
+        let stock = read_hshub_snapshot(eng).unwrap();
+        // The words to roll back to differ from the registers: peer 4 over NVLink link 0.
+        let want = hshub_route_config(&stock, 4, true, 1);
+        assert_ne!(want.c0, stock.c0);
+        assert_ne!(want.c2, stock.c2);
+        let hshub_writes = |m: &MockPramin| {
+            m.reg_writes
+                .iter()
+                .filter(|(off, _)| matches!(*off, C0 | 0x001f_bc04 | C2 | HSHUB_LTCS | FBHUB_LTCS))
+                .count()
+        };
+
+        // The runtime worker reports success but the registers still hold the old words: the
+        // rollback is not confirmed, and nothing is written directly behind the worker.
+        set_mock_runtime_hshub_update(Some(0));
+        mock.with(|m| m.reg_writes.clear());
+        assert!(!restore_hshub_snapshot(eng, &want));
+        mock.with(|m| assert_eq!(hshub_writes(m), 0));
+
+        // The worker applied the words (CONFIG0..2 and the peer bits of both LTCS words).
+        mock.with(|m| {
+            m.plain_regs.insert(C0, want.c0);
+            m.plain_regs.insert(C2, want.c2);
+            m.plain_regs.insert(FBHUB_LTCS, want.ltcs);
+            m.plain_regs.insert(HSHUB_LTCS, want.ltcs);
+        });
+        assert!(restore_hshub_snapshot(eng, &want));
+
+        // No parked worker (-ENODEV): the direct write is confirmed by the readback.
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        assert!(restore_hshub_snapshot(eng, &want));
+        mock.with(|m| {
+            assert_eq!(m.plain_regs.get(&C0), Some(&want.c0));
+            assert_eq!(m.plain_regs.get(&C2), Some(&want.c2));
+        });
+
+        // A direct write whose CONFIG2 reads back the old value is not a rollback.
+        install_hshub_stock_regs(&mock);
+        mock.with(|m| m.read_seq.entry(C2).or_default().push_back(stock.c2));
+        assert!(!restore_hshub_snapshot(eng, &want));
+
+        // A PRI-error word in the readback is not a match either.
+        install_hshub_stock_regs(&mock);
+        mock.with(|m| m.read_seq.entry(HSHUB_LTCS).or_default().push_back(0xbad0_0100));
+        assert!(!restore_hshub_snapshot(eng, &want));
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn free_p2p_slot_skips_taken_slots_and_slots_with_cleanup_debt() {
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        assert_eq!(eng.free_p2p_slot(0..4), Some(0));
+        assert_eq!(eng.free_p2p_slot(4..8), Some(4));
+        eng.p2p_peers[4].remote_gpu_id = 7;
+        eng.p2p_mailbox_cleanup_pending = 1 << 5;
+        assert_eq!(eng.free_p2p_slot(4..8), Some(6));
+        assert_eq!(eng.free_p2p_slot(0..8), Some(0));
+        eng.p2p_peers[6].remote_gpu_id = 8;
+        eng.p2p_peers[7].remote_gpu_id = 9;
+        assert_eq!(eng.free_p2p_slot(4..8), None);
+        eng.p2p_mailbox_cleanup_pending = 0;
+        assert_eq!(eng.free_p2p_slot(4..8), Some(5));
     }
 
     #[test]
